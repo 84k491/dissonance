@@ -1124,13 +1124,20 @@ impl Dissonance {
                 _ => return None,
             };
 
-            (
-                file.relative_path.clone(),
-                file.compose_path_from_tags(&file.tags()),
-            )
+            let Some(tag_based_rel_path) = file.compose_path_from_tags(&file.tags()) else {
+                println!(
+                    "Not moving {}: artist, album or title is empty",
+                    file.relative_path.display()
+                );
+                return None;
+            };
+
+            (file.relative_path.clone(), tag_based_rel_path)
         };
 
-        self.move_file(rel_path, tag_based_rel_path.clone());
+        if !self.move_file(rel_path, tag_based_rel_path.clone()) {
+            return None;
+        }
         self.save_cover_file_from_tags_of(&tag_based_rel_path);
         Some(tag_based_rel_path)
     }
@@ -1193,17 +1200,28 @@ impl Dissonance {
         let _ = remove_empty_subdirs::remove_empty_subdirs(&source);
     }
 
-    fn move_file(&mut self, from: PathBuf, to: PathBuf) {
+    fn move_file(&mut self, from: PathBuf, to: PathBuf) -> bool {
         let mut source_full_path = self.source.clone().unwrap();
         source_full_path.push(&from);
 
         let mut target_full_path = self.source.clone().unwrap();
         target_full_path.push(&to);
 
+        if from != to && target_full_path.exists() {
+            println!(
+                "Removing {}: {} already exists",
+                from.display(),
+                to.display()
+            );
+            self.delete_entry(from);
+            let _ = remove_empty_subdirs::remove_empty_subdirs(&self.source.clone().unwrap());
+            return true;
+        }
+
         let _ = fs::create_dir_all(target_full_path.parent().unwrap());
         if let Err(err) = fs::rename(&source_full_path, &target_full_path) {
             println!("Moving to {:?} failed, err: {}", target_full_path, err);
-            return;
+            return false;
         }
 
         // what the directories of the old path know, read before they are
@@ -1232,6 +1250,7 @@ impl Dissonance {
         self.restore_remote_mapping_of_path(&to, &carried);
 
         let _ = remove_empty_subdirs::remove_empty_subdirs(&self.source.clone().unwrap());
+        true
     }
 
     // The mapping of the artist and of the album directory of one file's path,
@@ -1305,7 +1324,9 @@ impl Dissonance {
                 });
 
                 let new_path = PathBuf::from(new_path_str);
-                self.move_file(old_path.clone(), new_path.clone());
+                if !self.move_file(old_path.clone(), new_path.clone()) {
+                    return None;
+                }
                 Some(new_path)
             }
             FsEntry::FsDirectory(d) => {
@@ -2844,7 +2865,9 @@ mod tests {
         assert_eq!(file.tags().album, "Vol. 3 The Subliminal Verses");
         assert_eq!(
             file.compose_path_from_tags(&file.tags()),
-            PathBuf::from("Slipknot/[2004] Vol. 3 The Subliminal Verses/[01] Duality.mp3")
+            Some(PathBuf::from(
+                "Slipknot/[2004] Vol. 3 The Subliminal Verses/[01] Duality.mp3"
+            ))
         );
 
         // and 'MoveFile' settles it for good

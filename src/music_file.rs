@@ -388,13 +388,20 @@ impl MusicFile {
         Some(relative_path)
     }
 
-    pub fn compose_path_from_tags(&self, input_tags: &Tags) -> PathBuf {
+    pub fn compose_path_from_tags(&self, input_tags: &Tags) -> Option<PathBuf> {
         let tags = {
             let mut t = input_tags.clone();
             t.remove_null_bytes();
             t.remove_invalid_symbols();
             t
         };
+
+        if tags.artist.trim().is_empty()
+            || tags.album.trim().is_empty()
+            || tags.title.trim().is_empty()
+        {
+            return None;
+        }
 
         let ext = self.relative_path.extension().unwrap().to_str().unwrap();
         let mut ret = PathBuf::new();
@@ -413,7 +420,7 @@ impl MusicFile {
         );
         ret.push(file_stem + "." + ext);
 
-        return ret;
+        return Some(ret);
     }
 
     pub fn tags(&self) -> Tags {
@@ -590,7 +597,7 @@ impl FsEntryTrait for MusicFile {
         let tags_path = self.compose_path_from_tags(&installed_tags);
 
         // a path has no cover of its own: 'cover.jpg' next to the file is it
-        if self.relative_path != tags_path || path_tags.has_art != installed_tags.has_art {
+        if tags_path.as_ref() != Some(&self.relative_path) || path_tags.has_art != installed_tags.has_art {
             ret.insert(Problem::MismatchedPath);
         }
 
