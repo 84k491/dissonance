@@ -622,17 +622,20 @@ fn flatten_tree(
         let rel_path = node.rel_path();
         let name = rel_path.file_name().unwrap().to_string_lossy().into_owned();
         let is_selected = selected.as_ref() == Some(rel_path);
+        let is_in_case_conflict = backend.is_in_case_conflict(rel_path);
 
         let (label, bg, text_color) = match node {
-            FsEntry::FsFile(_) | FsEntry::FsCoverFile(_) => {
-                (name, Color::from_argb_u8(0, 0, 0, 0), problem_color(false))
-            }
+            FsEntry::FsFile(_) | FsEntry::FsCoverFile(_) => (
+                name,
+                Color::from_argb_u8(0, 0, 0, 0),
+                problem_color(is_in_case_conflict),
+            ),
             FsEntry::FsMusicFile(f) => {
                 let prefix = if f.sync_data.synced { "" } else { "* " };
                 (
                     format!("{prefix}{name}"),
                     intention_color(f.sync_data.intention.clone(), is_selected),
-                    problem_color(f.has_problems()),
+                    problem_color(f.has_problems() || is_in_case_conflict),
                 )
             }
             FsEntry::FsDirectory(d) => {
@@ -640,7 +643,7 @@ fn flatten_tree(
                 (
                     format!("{prefix}{name}"),
                     intention_color(d.intention(), is_selected),
-                    problem_color(d.has_problems()),
+                    problem_color(d.has_problems() || is_in_case_conflict),
                 )
             }
         };
@@ -778,12 +781,16 @@ fn build_panels(
         }
     }
 
-    let found_problems = match entry {
+    let mut found_problems = match entry {
         FsEntry::FsMusicFile(mf) => mf.find_problems(),
         FsEntry::FsDirectory(d) => d.find_problems(),
         FsEntry::FsFile(f) => f.find_problems(),
         FsEntry::FsCoverFile(c) => backend.find_problems_of_cover_file(c),
     };
+
+    if backend.is_in_case_conflict(selected) {
+        found_problems.insert(Problem::CaseConflict);
+    }
 
     for problem in found_problems {
         problems.push(TextRow {

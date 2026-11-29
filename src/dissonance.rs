@@ -55,6 +55,7 @@ pub enum Problem {
     MissingTrackNumberInTags,
     MissingYearInTags,
     NoCover,
+    CaseConflict,
 }
 
 impl Display for Problem {
@@ -102,9 +103,15 @@ pub struct RemoveFileAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemoveEmptyDirsAction {
+    pub base_abs: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub enum FilesystemAction {
     Copy(CopyFileAction),
     Remove(RemoveFileAction),
+    RemoveEmptyDirs(RemoveEmptyDirsAction),
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +242,10 @@ impl Dissonance {
 
         filesystem_actions.extend(destination_extra);
 
+        filesystem_actions.push(FilesystemAction::RemoveEmptyDirs(RemoveEmptyDirsAction {
+            base_abs: self.destination.clone().unwrap(),
+        }));
+
         let to_copy_to_dest = unsynced
             .iter()
             .filter(|(_, v)| {
@@ -282,6 +293,7 @@ impl Dissonance {
                     },
                 );
             }
+            FilesystemAction::RemoveEmptyDirs(_) => {}
         }
     }
 
@@ -291,6 +303,30 @@ impl Dissonance {
             FsEntry::FsDirectory(d) => self.get_suitable_actions_for_dir(d),
             FsEntry::FsFile(f) => self.get_suitable_actions_for_invalid_file(f),
             FsEntry::FsCoverFile(c) => self.get_suitable_actions_for_cover_file(c),
+        }
+    }
+
+    pub fn is_in_case_conflict(&self, rel_path: &Path) -> bool {
+        rel_path
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .any(|path| self.has_case_twin(path))
+    }
+
+    fn has_case_twin(&self, rel_path: &Path) -> bool {
+        let parent = rel_path.parent().unwrap_or(Path::new(""));
+        let parent_dir = if parent.as_os_str().is_empty() {
+            &self.root_dir
+        } else {
+            match self.root_dir.find_recursive(parent) {
+                Some(FsEntry::FsDirectory(d)) => d,
+                _ => return false,
+            }
+        };
+
+        match rel_path.file_name() {
+            Some(name) => parent_dir.has_case_twin_of_child(Path::new(name)),
+            None => false,
         }
     }
 
@@ -325,6 +361,10 @@ impl Dissonance {
     }
 
     fn save_index(index: BTreeMap<PathBuf, SyncedEntry>) {
+        if index.is_empty() {
+            return;
+        }
+
         let path = config_file_path(INDEX_FILENAME);
 
         match fs::create_dir_all(path.parent().expect("No parent on index save")) {
@@ -979,7 +1019,7 @@ impl Dissonance {
                 Problem::InvalidCharacters => {
                     actions.insert(Action::FixCharacters);
                 }
-                Problem::NoCover => {}
+                Problem::NoCover | Problem::CaseConflict => {}
             }
         }
 
@@ -1366,8 +1406,9 @@ pub fn process_filesystem_action(
         FilesystemAction::Copy(copy_action) => {
             let from_abs = copy_action.from_base_abs.join(&copy_action.relative);
             let to_abs = copy_action.to_base_abs.join(&copy_action.relative);
-            match fs::create_dir_all(to_abs.parent().expect("No parent on mkdir")) {
-                Err(e) => println!("ERROR Failed to create dir: {} ({})", to_abs.display(), e),
+            let to_dir_abs = to_abs.parent().expect("No parent on mkdir");
+            match fs::create_dir_all(to_dir_abs) {
+                Err(e) => println!("ERROR Failed to create dir: {} ({})", to_dir_abs.display(), e),
                 Ok(_) => {}
             }
             println!("Copying: {} to {}", from_abs.display(), to_abs.display());
@@ -1394,6 +1435,21 @@ pub fn process_filesystem_action(
             FilesystemActionReport {
                 action: FilesystemAction::Remove(remove_action.clone()),
                 status: true,
+                iter,
+                total_size,
+            }
+        }
+        FilesystemAction::RemoveEmptyDirs(remove_empty_dirs_action) => {
+            println!(
+                "Removing empty dirs: {}",
+                remove_empty_dirs_action.base_abs.display()
+            );
+            let ok = remove_empty_subdirs::remove_empty_subdirs(&remove_empty_dirs_action.base_abs)
+                .is_ok();
+
+            FilesystemActionReport {
+                action: FilesystemAction::RemoveEmptyDirs(remove_empty_dirs_action.clone()),
+                status: ok,
                 iter,
                 total_size,
             }
@@ -1643,8 +1699,14 @@ mod tests {
 
         backend.sync_with_destination();
 
-        assert_eq!(backend.filesystem_actions.len(), 1);
+        assert_eq!(backend.filesystem_actions.len(), 2);
         match &backend.filesystem_actions[0] {
+            FilesystemAction::RemoveEmptyDirs(remove_empty_dirs) => {
+                assert_eq!(remove_empty_dirs.base_abs, dirs.destination().to_path_buf());
+            }
+            other => panic!("expected remove empty dirs action, got {other:?}"),
+        }
+        match &backend.filesystem_actions[1] {
             FilesystemAction::Copy(copy) => {
                 assert_eq!(copy.from_base_abs, dirs.source().to_path_buf());
                 assert_eq!(copy.to_base_abs, dirs.destination().to_path_buf());
@@ -1659,6 +1721,62 @@ mod tests {
 
         assert!(!!!dirs.destination().join("empty").exists());
         assert!(!!!dirs.destination().join("artist/readme.txt").exists());
+    }
+
+    #[test]
+    fn destination_dir_with_other_case_is_replaced_by_source_spelling() {
+        redirect_config_dir();
+
+        let dirs = TestDirs::new(
+            &[TestEntry {
+                path: "Born of Osiris/[2021] Angel Or Alien/[01] Poster Child.mp3",
+                kind: TestEntryKind::MusicFile,
+            }],
+            &[TestEntry {
+                path: "Born Of Osiris/[2021] Angel Or Alien/[01] Poster Child.mp3",
+                kind: TestEntryKind::MusicFile,
+            }],
+        );
+        let saved_state = AppSavedState {
+            source: Some(dirs.source().to_path_buf()),
+            destination: Some(dirs.destination().to_path_buf()),
+        };
+        let mut backend = Dissonance::new(saved_state);
+
+        let source_files = crate::directory::load_dir_hash_set_files_only(
+            dirs.source().to_path_buf(),
+            PathBuf::new(),
+        );
+        backend.handle_root_loaded(source_files);
+        backend.set_sync_intention(
+            PathBuf::from("Born of Osiris/[2021] Angel Or Alien/[01] Poster Child.mp3"),
+            SyncIntention::KeepSync,
+        );
+
+        backend.sync_with_destination();
+
+        assert_eq!(backend.filesystem_actions.len(), 3);
+        assert!(matches!(
+            backend.filesystem_actions[0],
+            FilesystemAction::Remove(_)
+        ));
+        assert!(matches!(
+            backend.filesystem_actions[1],
+            FilesystemAction::RemoveEmptyDirs(_)
+        ));
+        assert!(matches!(
+            backend.filesystem_actions[2],
+            FilesystemAction::Copy(_)
+        ));
+
+        apply_filesystem_actions(&mut backend);
+
+        assert!(!dirs.destination().join("Born Of Osiris").exists());
+        assert!(
+            dirs.destination()
+                .join("Born of Osiris/[2021] Angel Or Alien/[01] Poster Child.mp3")
+                .is_file()
+        );
     }
 
     static ARTIST_DIR: &str = "Beatles";

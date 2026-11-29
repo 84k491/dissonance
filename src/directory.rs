@@ -361,6 +361,21 @@ impl Directory {
         &self.children
     }
 
+    pub fn has_case_twin_of_child(&self, child_name: &Path) -> bool {
+        let folded_name = fold_case(child_name);
+        self.children
+            .keys()
+            .filter(|name| fold_case(name) == folded_name)
+            .count()
+            > 1
+    }
+
+    fn has_case_twin_children(&self) -> bool {
+        let folded_names: HashSet<String> =
+            self.children.keys().map(|name| fold_case(name)).collect();
+        folded_names.len() != self.children.len()
+    }
+
     // TODO return FsEntry?
     pub fn children_music_files_recursive(&self) -> Vec<PathBuf> {
         let mut ret = Vec::<PathBuf>::new();
@@ -711,6 +726,10 @@ impl FsEntryTrait for Directory {
     }
 
     fn has_problems(&self) -> bool {
+        if self.has_case_twin_children() {
+            return true;
+        }
+
         for (_, child) in &self.children {
             if self.is_cover_file_of_album(child) {
                 continue;
@@ -811,6 +830,10 @@ fn detach_first_component(rel_path: &Path) -> (Option<PathBuf>, Option<PathBuf>)
     }
 
     return (parent_opt, right_part_opt);
+}
+
+fn fold_case(name: &Path) -> String {
+    name.to_string_lossy().to_lowercase()
 }
 
 pub fn load_dir_hash_set_files_only(
